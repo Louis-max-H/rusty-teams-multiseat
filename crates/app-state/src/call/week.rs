@@ -224,12 +224,16 @@ impl AppState {
         let offset = Local::now().offset().fix();
         let (from, to) = dates_range(&self.calendar_dates(), offset);
         if self.mode.demo {
-            let mut events = demo_events(demo_anchor());
-            // Demo meetings sit Monday to Friday of the week the grid shows.
-            // The Monday inside the first shown week, whatever day the week starts on.
-            let dates = self.calendar_dates();
-            let anchor = dates.get(6).or(dates.last()).copied().unwrap_or(start);
-            events.extend(demo_week(week_start(anchor, Weekday::Mon), offset));
+            let mut events = Vec::new();
+            // The demo calendar belongs to the first demo account.
+            if self.is_primary_account() {
+                events.extend(demo_events(demo_anchor()));
+                // Demo meetings sit Monday to Friday of the week the grid shows.
+                // The Monday inside the first shown week, whatever day the week starts on.
+                let dates = self.calendar_dates();
+                let anchor = dates.get(6).or(dates.last()).copied().unwrap_or(start);
+                events.extend(demo_week(week_start(anchor, Weekday::Mon), offset));
+            }
             events.extend(self.demo_meetings.iter().cloned());
             events.retain(|event| event.end > from && event.start < to);
             events.sort_by_key(|event| (event.start, event.end));

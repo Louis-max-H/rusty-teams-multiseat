@@ -62,6 +62,9 @@ fn set_stage(stage: Stage, cx: &mut App) {
 }
 
 fn with_store<R>(cx: &App, read: impl FnOnce(&store::Store) -> R) -> Option<R> {
+    if let Some(store) = crate::workspace::Workspace::app_store(cx) {
+        return Some(read(&store));
+    }
     cx.try_global::<AppHandle>()
         .map(|handle| read(&handle.0.read(cx).store))
 }

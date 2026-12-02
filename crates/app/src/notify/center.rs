@@ -91,8 +91,23 @@ impl OpenWindow {
     }
 }
 
+/// What the notification centers of several accounts share: one badge for all, and the screen
+/// space each one's toast stack takes, so stacks of two accounts do not cover each other.
+#[derive(Default)]
+struct AccountCenters {
+    counts: HashMap<String, usize>,
+    stack_heights: HashMap<String, i32>,
+    primary: Option<WeakEntity<NotificationCenter>>,
+    centers: HashMap<String, WeakEntity<NotificationCenter>>,
+}
+
+impl Global for AccountCenters {}
+
 pub struct NotificationCenter {
     app: Entity<AppState>,
+    /// The first account's center owns the tray, the badge and the main window's icon.
+    primary: bool,
+    account_id: String,
     activity: Entity<ActivityCenter>,
     main_window: AnyWindowHandle,
     main_native: Option<NativeHandle>,
@@ -150,13 +165,21 @@ impl NotificationCenter {
         settings.account = app.read(cx).account_chat_settings().notifications;
         let app_icon = active_appearance::current(cx).app_icon;
         let initial_presence = tray_presence_from(&app.read(cx), false);
-        let tray = if app.read(cx).mode.demo || !settings.show_in_tray {
+        let primary = app.read(cx).is_primary_account();
+        let account_id = app.read(cx).account_id.clone();
+        let tray = if app.read(cx).mode.demo || !settings.show_in_tray || !primary {
             None
         } else {
             Tray::new(initial_presence.clone(), app_icon.png())
         };
         let last_tray_presence = tray.as_ref().map(|_| initial_presence);
-        platform::set_window_icon(window, app_icon.png());
+        let weak = cx.entity().downgrade();
+        let centers = cx.default_global::<AccountCenters>();
+        centers.centers.insert(account_id.clone(), weak.clone());
+        if primary {
+            centers.primary = Some(weak);
+            platform::set_window_icon(window, app_icon.png());
+        }
         let appearance_observation = cx.observe_global::<ActiveAppearance>(|this, cx| {
             this.apply_app_icon(active_appearance::current(cx).app_icon, cx)
         });
@@ -182,6 +205,8 @@ impl NotificationCenter {
         let proposal_observation =
             agent_api::handle(cx).map(|api| cx.observe(&api, |this, _, cx| this.on_proposals(cx)));
         let center = NotificationCenter {
+            primary,
+            account_id,
             started_at: Utc::now(),
             known_proposals: HashSet::new(),
             _proposal_observation: proposal_observation,
@@ -244,7 +269,8 @@ impl NotificationCenter {
         if !center.demo_mode {
             center.prefetch_sounds(cx);
         }
-        if center.app.read(cx).mode.demo {
+        // Demo toasts and rings belong to the first demo account.
+        if center.app.read(cx).mode.demo && center.primary {
             if demo_scene().is_none() {
                 cx.spawn(async move |this, cx| {
                     cx.background_executor().timer(DEMO_SPEC_DELAY).await;
@@ -800,7 +826,77 @@ impl NotificationCenter {
         self.stack.visible().iter().map(|toast| toast.id).collect()
     }
 
+    /// Shows this center's account in the window, e.g. before opening the chat of its toast.
+    fn focus_own_account(&self, cx: &mut Context<Self>) {
+        let account_id = self.account_id.clone();
+        if let Some(workspace) = crate::workspace::Workspace::handle(cx) {
+            cx.defer(move |cx| {
+                workspace.update(cx, |workspace, cx| workspace.focus(&account_id, cx))
+            });
+        }
+    }
+
+    /// The account's colour for its toasts, when several accounts share the screen.
+    pub fn account_marker(&self, cx: &App) -> Option<Hsla> {
+        let workspace = crate::workspace::Workspace::handle(cx)?;
+        let workspace = workspace.read(cx);
+        if !workspace.has_several() {
+            return None;
+        }
+        workspace
+            .account(&self.account_id)
+            .map(crate::views::status_menu::account_color)
+    }
+
+    /// The screen area for this center's toasts, less what other accounts' stacks already take.
     fn work_area(&self, cx: &App) -> WorkArea {
+        let mut area = self.screen_area(cx);
+        let taken: i32 = cx
+            .try_global::<AccountCenters>()
+            .map(|centers| {
+                centers
+                    .stack_heights
+                    .iter()
+                    .filter(|(account_id, _)| **account_id != self.account_id)
+                    .map(|(_, height)| *height)
+                    .sum()
+            })
+            .unwrap_or_default();
+        if self.settings.corner.is_bottom() {
+            area.bottom -= taken;
+        } else {
+            area.top += taken;
+        }
+        area
+    }
+
+    fn note_stack_height(&self, slots: &[Slot], cx: &mut App) {
+        let top = slots.iter().map(|slot| slot.y).min();
+        let bottom = slots.iter().map(|slot| slot.y + slot.height).max();
+        let height = match (top, bottom) {
+            (Some(top), Some(bottom)) => bottom - top + (layout::STACK_GAP as i32),
+            _ => 0,
+        };
+        let centers = cx.default_global::<AccountCenters>();
+        let previous = centers
+            .stack_heights
+            .insert(self.account_id.clone(), height);
+        if previous.unwrap_or_default() == height {
+            return;
+        }
+        // The other accounts' stacks move aside; their own heights do not depend on this one.
+        let others: Vec<Entity<NotificationCenter>> = centers
+            .centers
+            .iter()
+            .filter(|(account_id, _)| **account_id != self.account_id)
+            .filter_map(|(_, center)| center.upgrade())
+            .collect();
+        for other in others {
+            cx.defer(move |cx| other.update(cx, |center, cx| center.sync_windows(cx)));
+        }
+    }
+
+    fn screen_area(&self, cx: &App) -> WorkArea {
         if let Some(area) = self.main_native.and_then(platform::work_area) {
             return area;
         }
@@ -924,6 +1020,13 @@ impl NotificationCenter {
         heights.extend(call_toasts.iter().map(|(_, height)| *height));
         let with_hide_all = visible.len() > 1 || self.stack.queued_count() > 0;
         let slots = layout::stack_slots(area, self.settings.corner, &heights, with_hide_all);
+        let taken: Vec<Slot> = slots
+            .toasts
+            .iter()
+            .chain(slots.pill.iter())
+            .copied()
+            .collect();
+        self.note_stack_height(&taken, cx);
         for (id, slot) in visible.iter().zip(slots.toasts.iter()) {
             self.place_toast(*id, *slot, area, cx);
         }
@@ -1654,6 +1757,9 @@ impl NotificationCenter {
         if let Some(tray) = &mut self.tray {
             tray.set_app_icon(icon.png(), mention);
         }
+        if !self.primary {
+            return;
+        }
         let _ = self.main_window.update(cx, |_, window, _| {
             platform::set_window_icon(window, icon.png())
         });
@@ -1663,7 +1769,7 @@ impl NotificationCenter {
         if !shown {
             self.tray = None;
             self.last_tray_presence = None;
-        } else if self.tray.is_none() && !self.demo_mode {
+        } else if self.tray.is_none() && !self.demo_mode && self.primary {
             let presence = tray_presence_from(self.app.read(cx), !self.unread_mentions.is_empty());
             self.tray = Tray::new(presence, self.app_icon.png());
             self.last_tray_presence = None;
@@ -1689,15 +1795,42 @@ impl NotificationCenter {
     }
 
     fn refresh_badge(&mut self, cx: &mut Context<Self>) {
-        let state = self.app.read(cx);
-        let count = taskbar_badge_count(
-            &state.sidebar,
-            self.activity.read(cx).feed(),
-            state.directory.section_settings.adaptive_rail(),
-        ) + crate::agent_api::unseen_proposal_count(cx);
-        let still_unread = unread_conversation_ids(&state.sidebar);
+        let (count, still_unread) = {
+            let state = self.app.read(cx);
+            let count = taskbar_badge_count(
+                &state.sidebar,
+                self.activity.read(cx).feed(),
+                state.directory.section_settings.adaptive_rail(),
+            );
+            let still_unread: HashSet<String> = unread_conversation_ids(&state.sidebar)
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+            (count, still_unread)
+        };
+        let count = count
+            + if self.primary {
+                crate::agent_api::unseen_proposal_count(cx)
+            } else {
+                0
+            };
         self.unread_mentions
-            .retain(|conversation_id| still_unread.contains(conversation_id.as_str()));
+            .retain(|conversation_id| still_unread.contains(conversation_id));
+        let centers = cx.default_global::<AccountCenters>();
+        let previous = centers.counts.insert(self.account_id.clone(), count);
+        if !self.primary {
+            // The first account's center shows one badge for every account.
+            if previous != Some(count)
+                && let Some(primary) = centers
+                    .primary
+                    .clone()
+                    .and_then(|primary| primary.upgrade())
+            {
+                cx.defer(move |cx| primary.update(cx, |center, cx| center.refresh_badge(cx)));
+            }
+            return;
+        }
+        let count: usize = centers.counts.values().sum();
         let badge = badge_for(count);
         let mention_dot = !self.unread_mentions.is_empty();
         if badge == self.shown_badge && mention_dot == self.shown_mention_dot {
@@ -1866,6 +1999,7 @@ impl NotificationCenter {
         if let Some(proposal_id) = proposal_id {
             agent_api::mark_proposal_seen(&proposal_id, cx);
         }
+        self.focus_own_account(cx);
         self.raise_main_window(cx);
         let selection = selection_for(&self.app.read(cx).sidebar, &conversation_id);
         if let Some(selection) = selection {

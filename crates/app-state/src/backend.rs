@@ -180,7 +180,10 @@ fn link_signal_for(kind: StatusKind) -> Option<LinkSignal> {
     }
 }
 
+/// Starts the backend of one signed-in account. `account` is its id in `accounts.json`.
+#[allow(clippy::too_many_arguments)]
 pub fn start(
+    account: String,
     store: Arc<Store>,
     transport: Arc<dyn Transport>,
     ringable: bool,
@@ -190,6 +193,7 @@ pub fn start(
 ) -> mpsc::UnboundedReceiver<BackendEvent> {
     let (sender, receiver) = mpsc::unbounded_channel();
     crate::runtime::handle().spawn(supervise(
+        account,
         store,
         transport,
         ringable,
@@ -201,7 +205,9 @@ pub fn start(
     receiver
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn supervise(
+    account: String,
     store: Arc<Store>,
     transport: Arc<dyn Transport>,
     ringable: bool,
@@ -213,7 +219,7 @@ async fn supervise(
     let _ = events.send(BackendEvent::Connection(ConnectionState::Connecting));
     let home = loop {
         match Session::with_transport(transport.clone(), SessionConfig::for_app()).await {
-            Ok(session) => break session,
+            Ok(session) => break session.for_account(&account),
             Err(error) => {
                 let state = classify_session_error(&error);
                 let wait = retry_after(&state);

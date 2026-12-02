@@ -49,6 +49,7 @@ use crate::theme;
 use app_ui_kit::layout::SIDEBAR_WIDTH;
 use gpui_kit::component::input::InputState;
 
+mod account_rows;
 pub(crate) mod channel_filter_bar;
 pub(crate) mod chat_filter_bar;
 
@@ -372,6 +373,8 @@ pub struct SidebarView {
     _subscription: Subscription,
     _agent_observation: Option<Subscription>,
     _runs_observation: Option<Subscription>,
+    /// Other accounts' chats are listed here too, so their changes redraw this list.
+    _workspace_observation: Option<Subscription>,
 }
 
 fn preview_text(preview: &Preview) -> Option<(String, bool)> {
@@ -498,6 +501,8 @@ impl SidebarView {
             _subscription: subscription,
             _agent_observation: agent_observation,
             _runs_observation: runs_observation,
+            _workspace_observation: crate::workspace::Workspace::handle(cx)
+                .map(|workspace| cx.observe(&workspace, |_, _, cx| cx.notify())),
         }
     }
 
@@ -1004,6 +1009,7 @@ impl SidebarView {
         proposal_agent: Option<&'static str>,
         directory: &Directory,
         menu: &MenuContext,
+        account_marker: Option<Hsla>,
     ) -> AnyElement {
         let ring = if selected {
             theme::surface_raised()
@@ -1196,6 +1202,9 @@ impl SidebarView {
                         });
                     })
             })
+            .when_some(account_marker, |row, color| {
+                row.child(account_rows::account_bar(color))
+            })
             .child(avatar)
             .child(lines)
             .child(more_button)
@@ -1291,6 +1300,12 @@ impl SidebarView {
             list = list.child(quick_views);
             y += quick_height;
         }
+        let other_accounts = if self.chat_filter.is_active() {
+            Vec::new()
+        } else {
+            self.other_accounts(cx)
+        };
+        let own_marker = self.own_account_marker(cx);
         for (section, section_menu) in sections.iter().zip(section_menus) {
             list = with_spacer(list, &mut skipped_height);
             list = list.child(self.section_header(section, section_menu, cx));
@@ -1298,14 +1313,38 @@ impl SidebarView {
             if section.collapsed {
                 continue;
             }
-            for item in &section.items {
+            // With several accounts, the chats section mixes every account's chats by time.
+            let rows = if section.kind == SectionKind::Others && !other_accounts.is_empty() {
+                let state = self.state.read(cx);
+                account_rows::mixed_rows(&section.items, &other_accounts, |chat_id| {
+                    state
+                        .sidebar
+                        .chats
+                        .iter()
+                        .find(|chat| chat.id == chat_id)
+                        .and_then(|chat| chat.preview_at.or(chat.last_message_at))
+                })
+            } else {
+                section
+                    .items
+                    .iter()
+                    .map(account_rows::MixedRow::Own)
+                    .collect()
+            };
+            for row in &rows {
+                let item = row.item();
                 let on_screen = y + row_height >= visible_from && y <= visible_to;
-                if on_screen {
+                if on_screen && matches!(row, account_rows::MixedRow::Own(_)) {
                     collect_faces(&item.avatar, &mut faces);
                     presence_users.extend(item.presence_user.clone());
                 }
                 if on_screen {
                     list = with_spacer(list, &mut skipped_height);
+                    if let account_rows::MixedRow::Other(account, item) = row {
+                        list = list.child(self.other_account_row(account, item, compact, cx));
+                        y += row_height;
+                        continue;
+                    }
                     let is_selected = selected == Some(Selection::Chat(item.id.clone()));
                     let directory = &directory_state.read(cx).directory;
                     let local_preview = local_previews.get(&item.id).filter(|_| !is_selected);
@@ -1317,6 +1356,7 @@ impl SidebarView {
                         proposal_agents.get(&item.id).copied(),
                         directory,
                         &menu,
+                        own_marker,
                     ));
                 } else {
                     skipped_height += row_height;
@@ -1393,7 +1433,16 @@ impl SidebarView {
             .overflow_y_scrollbar()
             .track_scroll(&self.chats_scroll)
             .child(list);
-        with_top_edge(scroll_area, &self.chats_scroll, SIDEBAR_SCROLL_DIVIDER).into_any_element()
+        let scroll_area = with_top_edge(scroll_area, &self.chats_scroll, SIDEBAR_SCROLL_DIVIDER);
+        match self.account_filter_row(cx) {
+            Some((filter_row, _)) => v_flex()
+                .flex_1()
+                .min_h_0()
+                .child(filter_row)
+                .child(scroll_area)
+                .into_any_element(),
+            None => scroll_area.into_any_element(),
+        }
     }
 
     fn request_lazy_data(

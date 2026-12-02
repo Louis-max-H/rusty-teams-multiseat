@@ -31,7 +31,12 @@ impl AppState {
 
     pub fn refresh_calendar(&mut self, cx: &mut Context<Self>) {
         if self.mode.demo {
-            let mut events = demo_events(demo_anchor());
+            // The demo calendar belongs to the first demo account.
+            let mut events = if self.is_primary_account() {
+                demo_events(demo_anchor())
+            } else {
+                Vec::new()
+            };
             events.extend(self.demo_meetings.iter().cloned());
             events.sort_by_key(|event| (event.start, event.end));
             self.apply_calendar(events, cx);

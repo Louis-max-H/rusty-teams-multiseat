@@ -484,11 +484,12 @@ fn target_name(model: &ToastModel) -> String {
 impl Render for ToastView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let id = self.id;
-        let (model, preview_on) = {
+        let (model, preview_on, account_marker) = {
             let center = self.center.read(cx);
             (
                 center.model(id).cloned(),
                 center.settings().account.show_preview,
+                center.account_marker(cx),
             )
         };
         let Some(model) = model else {
@@ -572,9 +573,23 @@ impl Render for ToastView {
                 }
             }))
             .child(div().size_full().p(px(TOAST_PADDING)).child(content))
+            // With several accounts, the edge in the account's colour says whose message it is.
+            .when_some(account_marker, |toast, color| {
+                toast.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .bottom_0()
+                        .w(px(ACCOUNT_STRIPE_WIDTH))
+                        .bg(color),
+                )
+            })
             .into_any_element()
     }
 }
+
+const ACCOUNT_STRIPE_WIDTH: f32 = 4.;
 
 pub struct PillView {
     center: Entity<NotificationCenter>,

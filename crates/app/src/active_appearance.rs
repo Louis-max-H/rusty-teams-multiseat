@@ -62,6 +62,20 @@ fn restyle(cx: &mut App) {
     cx.refresh_windows();
 }
 
+/// Takes the appearance of another account's cache and its colour as accent, when the window
+/// shows that account's conversations.
+pub fn switch_account(store: &Store, accent: Option<u32>, cx: &mut App) {
+    let settings = appearance::load(store);
+    let system = system(cx);
+    cx.set_global(ActiveAppearance { settings, system });
+    zoom::set_factor(settings.zoom);
+    theme::set_active_accent(accent);
+    theme::set_active_scheme(settings.color_scheme.id);
+    theme::set_active_shade(settings.theme.shade(system));
+    theme::apply(cx);
+    cx.refresh_windows();
+}
+
 pub fn set_color_scheme(scheme: &'static ColorScheme, store: &Store, cx: &mut App) {
     let settings = AppearanceSettings {
         color_scheme: scheme,

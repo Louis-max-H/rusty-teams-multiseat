@@ -1,5 +1,6 @@
 mod team_keys;
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use gpui_kit::component::{elevation, h_flex, v_flex};
@@ -196,7 +197,11 @@ struct KeptParts {
     call_windows: Entity<CallWindows>,
 }
 
-impl Global for KeptParts {}
+/// Kept parts of each account's shell, by the entity id of the account's state.
+#[derive(Default)]
+struct KeptPartsByAccount(HashMap<EntityId, KeptParts>);
+
+impl Global for KeptPartsByAccount {}
 
 pub struct AppShell {
     state: Entity<AppState>,
@@ -299,7 +304,10 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let kept = cx.try_global::<KeptParts>().cloned();
+        let primary = state.read(cx).is_primary_account();
+        let kept = cx
+            .try_global::<KeptPartsByAccount>()
+            .and_then(|kept| kept.0.get(&state.entity_id()).cloned());
         let reopened = kept.is_some();
         let activity = match &kept {
             Some(kept) => {
@@ -451,11 +459,14 @@ impl AppShell {
                 let notifications = cx
                     .new(|cx| NotificationCenter::new(state.clone(), activity.clone(), window, cx));
                 let call_windows = cx.new(|cx| CallWindows::new(state.clone(), window, cx));
-                cx.set_global(KeptParts {
-                    activity: activity.clone(),
-                    notifications: notifications.clone(),
-                    call_windows: call_windows.clone(),
-                });
+                cx.default_global::<KeptPartsByAccount>().0.insert(
+                    state.entity_id(),
+                    KeptParts {
+                        activity: activity.clone(),
+                        notifications: notifications.clone(),
+                        call_windows: call_windows.clone(),
+                    },
+                );
                 (notifications, call_windows)
             }
         };
@@ -479,11 +490,15 @@ impl AppShell {
                     .update(cx, |state, cx| state.release_push_to_talk(cx));
             }
         });
-        let closing = notifications.clone();
-        window.on_window_should_close(cx, move |_, cx| {
-            let hidden = closing.update(cx, |notifications, cx| notifications.intercept_close(cx));
-            !hidden && !quit_instead_of_close(cx)
-        });
+        // The first account's shell decides what closing the window does, for every account.
+        if primary {
+            let closing = notifications.clone();
+            window.on_window_should_close(cx, move |_, cx| {
+                let hidden =
+                    closing.update(cx, |notifications, cx| notifications.intercept_close(cx));
+                !hidden && !quit_instead_of_close(cx)
+            });
+        }
         let mut shell = AppShell {
             state,
             rail,
@@ -536,6 +551,7 @@ impl AppShell {
             launched_by_autostart,
         } = startup;
         if !reopened
+            && primary
             && shell
                 .notifications
                 .read(cx)
@@ -564,21 +580,24 @@ impl AppShell {
             });
         }
         #[cfg(any(windows, target_os = "linux"))]
-        cx.spawn_in(window, async move |this, cx| {
-            loop {
-                cx.background_executor().timer(updater::POLL_INTERVAL).await;
-                if this
-                    .update_in(cx, |this, window, cx| this.poll_update(window, cx))
-                    .is_err()
-                {
-                    break;
+        if primary {
+            cx.spawn_in(window, async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(updater::POLL_INTERVAL).await;
+                    if this
+                        .update_in(cx, |this, window, cx| this.poll_update(window, cx))
+                        .is_err()
+                    {
+                        break;
+                    }
                 }
-            }
-        })
-        .detach();
+            })
+            .detach();
+        }
         // Linux asks before downloading (`linux_update`); Windows downloads quietly.
         #[cfg(windows)]
-        if let Some(running_tag) = app_base::version::release_tag()
+        if primary
+            && let Some(running_tag) = app_base::version::release_tag()
             && !updater::updates_disabled()
         {
             watch_releases(running_tag, cx);
@@ -967,6 +986,11 @@ impl AppShell {
         }
     }
 
+    /// Gives this shell the keyboard focus, e.g. when its account is shown again.
+    pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.restore_focus(window, cx);
+    }
+
     fn restore_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
         match &self.image_viewer {
             Some(viewer) => {
@@ -1204,7 +1228,10 @@ impl Render for AppShell {
                                     crate::browser_sign_in::BrowserSignInState::AwaitingSignIn
                                 );
                                 if signing_in {
-                                    crate::linux_browser::request_login_window(true);
+                                    crate::linux_browser::request_login_window_for(
+                                        &state.account_id,
+                                        true,
+                                    );
                                     return;
                                 }
                             }

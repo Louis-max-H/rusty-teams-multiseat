@@ -140,7 +140,9 @@ fn current_step(cx: &App) -> Step {
         return step(phase(cx), false, false);
     };
     let state = state.read(cx);
-    step(phase(cx), state.in_call(), load_confirm(&state.store))
+    let store = crate::workspace::Workspace::app_store(cx).unwrap_or_else(|| state.store.clone());
+    let in_call = state.in_call() || crate::workspace::Workspace::any_in_call(cx);
+    step(phase(cx), in_call, load_confirm(&store))
 }
 
 /// True when a quit now would not quit right away (question, or hang-up running).

@@ -119,7 +119,8 @@ fn settings_toggle(
 /// The same setting as "Always ask before quitting" in the quit question. Kept in the
 /// local database: Teams has no such setting.
 fn confirm_quit_row(app: &Entity<AppState>, cx: &App) -> Stateful<Div> {
-    let store = app.read(cx).store.clone();
+    let store =
+        crate::workspace::Workspace::app_store(cx).unwrap_or_else(|| app.read(cx).store.clone());
     let enabled = crate::quit::load_confirm(&store);
     let detail = if cfg!(target_os = "macos") {
         tr("settings.general.confirm_quit_in_call_detail_macos")
@@ -254,7 +255,10 @@ fn external_browser_rows(app: &Entity<AppState>, cx: &App) -> Vec<AnyElement> {
     {
         use crate::external_browser::{self, ExternalBrowser};
 
-        let selected = external_browser::load(&app.read(cx).store);
+        let selected = external_browser::load(
+            &crate::workspace::Workspace::app_store(cx)
+                .unwrap_or_else(|| app.read(cx).store.clone()),
+        );
         let current_label = external_browser::available_choices()
             .iter()
             .find(|choice| choice.id == selected.id())
@@ -283,7 +287,9 @@ fn external_browser_rows(app: &Entity<AppState>, cx: &App) -> Vec<AnyElement> {
                         } else {
                             ExternalBrowser::Program(id.clone())
                         };
-                        external_browser::save(&state.store, &browser);
+                        let store = crate::workspace::Workspace::app_store(cx)
+                            .unwrap_or_else(|| state.store.clone());
+                        external_browser::save(&store, &browser);
                         cx.notify();
                     });
                 })

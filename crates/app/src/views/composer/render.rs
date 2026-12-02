@@ -63,6 +63,9 @@ pub(super) fn looks_like_url(text: &str) -> bool {
         && !text.contains(char::is_whitespace)
 }
 
+/// The bar in the account's colour on the message box's left edge, with several accounts.
+const ACCOUNT_BAR_WIDTH: f32 = 3.;
+
 impl Composer {
     pub(super) fn update_link_preview(&mut self, cx: &mut Context<Self>) {
         if self.editing.is_some() {
@@ -287,6 +290,9 @@ impl Composer {
 impl Render for Composer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.input.focus_handle(cx).contains_focused(window, cx);
+        // With several accounts the box keeps its account's colour: it says who sends.
+        let account_marker =
+            crate::views::status_menu::account_marker(&self.app.read(cx).account_id, cx);
         let can_send = self.can_send(cx);
         let can_attach = self.editing.is_none();
         let send = div()
@@ -895,9 +901,21 @@ impl Render for Composer {
                             .bg(theme::surface_raised())
                             .border_1()
                             .border_color(if focused {
-                                theme::accent()
+                                account_marker.unwrap_or_else(theme::accent)
                             } else {
                                 transparent_black()
+                            })
+                            .when_some(account_marker, |field, color| {
+                                field.child(
+                                    div()
+                                        .absolute()
+                                        .left(px(4.))
+                                        .top(px(10.))
+                                        .bottom(px(10.))
+                                        .w(px(ACCOUNT_BAR_WIDTH))
+                                        .rounded_full()
+                                        .bg(color),
+                                )
                             })
                             .child(
                                 canvas(

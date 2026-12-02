@@ -294,6 +294,27 @@ impl Config {
         self
     }
 
+    /// The same profile name inside the snap's own folder when the browser is a snap package.
+    /// A snap browser cannot write to hidden folders such as `~/.local/share`: it ignores such a
+    /// profile and opens its default one, which another managed browser may already hold.
+    /// Unchanged for a browser that is not a snap.
+    pub fn in_snap_folder(mut self, home_dir: &Path) -> Config {
+        let Some(snap) = self
+            .executable()
+            .ok()
+            .and_then(|executable| snap_name(&executable, &|path| std::fs::read(path).ok()))
+        else {
+            return self;
+        };
+        let parent = home_dir.join("snap").join(snap).join("common");
+        let name = Path::new(&self.profile)
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| PROFILE_NAME.to_owned());
+        self.profile = parent.join(name).to_string_lossy().into_owned();
+        self
+    }
+
     pub fn executable(&self) -> Result<PathBuf, BrowserError> {
         find_browser(
             &self.search,
@@ -428,8 +449,62 @@ fn wsl_windows_variables() -> Result<HashMap<String, String>, BrowserError> {
         .ok_or_else(|| BrowserError::Environment("cmd.exe returned no %LOCALAPPDATA%".into()))
 }
 
+/// The snap package an executable runs: `/snap/bin/<name>`, or a launcher script that only
+/// calls `/snap/bin/<name>` (Ubuntu's `/usr/bin/firefox`). `read` gives a file's bytes.
+pub(crate) fn snap_name(
+    executable: &Path,
+    read: &dyn Fn(&Path) -> Option<Vec<u8>>,
+) -> Option<String> {
+    const SNAP_BIN: &str = "/snap/bin/";
+    const MAX_SCRIPT: usize = 16 * 1024;
+    let is_name = |name: &str| {
+        !name.is_empty()
+            && name.chars().all(|character| {
+                character.is_ascii_alphanumeric() || character == '-' || character == '_'
+            })
+    };
+    if let Ok(rest) = executable.strip_prefix(SNAP_BIN) {
+        let name = rest.to_string_lossy().into_owned();
+        return is_name(&name).then_some(name);
+    }
+    let bytes = read(executable)?;
+    if bytes.len() > MAX_SCRIPT || !bytes.starts_with(b"#!") {
+        return None;
+    }
+    let script = String::from_utf8_lossy(&bytes);
+    let (_, after) = script.split_once(SNAP_BIN)?;
+    let name: String = after
+        .chars()
+        .take_while(|character| {
+            character.is_ascii_alphanumeric() || *character == '-' || *character == '_'
+        })
+        .collect();
+    is_name(&name).then_some(name)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_snap_browser_is_found_by_its_path_or_its_launcher_script() {
+        let none = |_: &Path| None;
+        assert_eq!(
+            super::snap_name(Path::new("/snap/bin/chromium"), &none).as_deref(),
+            Some("chromium")
+        );
+        let script = |_: &Path| {
+            Some(b"#!/bin/sh\nif ! [ -x /snap/bin/firefox ]; then exit 1; fi\nexec /snap/bin/firefox \"$@\"\n".to_vec())
+        };
+        assert_eq!(
+            super::snap_name(Path::new("/usr/bin/firefox"), &script).as_deref(),
+            Some("firefox")
+        );
+        let binary = |_: &Path| Some(b"\x7fELF/snap/bin/firefox".to_vec());
+        assert_eq!(
+            super::snap_name(Path::new("/usr/bin/google-chrome"), &binary),
+            None
+        );
+    }
+
     use super::*;
     use std::ffi::OsString;
 

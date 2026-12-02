@@ -502,11 +502,291 @@ pub fn start(endpoint: &str) -> Arc<dyn session::Transport> {
 }
 
 pub fn stop() {
+    stop_account_browsers();
     let Some(browser) = LINUX_BROWSER.get().cloned() else {
         return;
     };
     let _ = app_base::runtime::handle().block_on(async move {
         let _ = tokio::time::timeout(STOP_TIMEOUT, browser.stop()).await;
+    });
+}
+
+/// The managed browser of an account added beside the first one: its own profile and port, so
+/// each account keeps its own Microsoft session. Guest org sign-in and tab parking stay with the
+/// first account's browser.
+struct AccountBrowser {
+    account_id: String,
+    browser: browser::Browser,
+    events: mpsc::UnboundedSender<BackendEvent>,
+    login: AtomicU8,
+}
+
+static ACCOUNT_BROWSERS: Mutex<Vec<Arc<AccountBrowser>>> = Mutex::new(Vec::new());
+
+impl AccountBrowser {
+    fn publish(&self, state: BrowserSignInState) {
+        let _ = self.events.send(BackendEvent::BrowserSignIn(state));
+    }
+
+    fn request_login_window(self: &Arc<Self>, force: bool) {
+        let visible = self.browser.is_visible_managed();
+        let busy = self.browser.is_busy();
+        let current = match self.login.load(Ordering::SeqCst) {
+            1 => LoginLaunch::Opening,
+            2 => LoginLaunch::Shown,
+            _ => LoginLaunch::Idle,
+        };
+        let Some(next) = login_launch_decision(current, visible, busy, force) else {
+            return;
+        };
+        if self
+            .login
+            .compare_exchange(
+                current as u8,
+                next as u8,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_err()
+        {
+            return;
+        }
+        let this = self.clone();
+        app_base::runtime::handle().spawn(async move {
+            this.publish(BrowserSignInState::Opening);
+            match this.browser.login_window().await {
+                Ok(()) => {
+                    this.login.store(LoginLaunch::Shown as u8, Ordering::SeqCst);
+                    this.publish(BrowserSignInState::AwaitingSignIn);
+                }
+                Err(error) => {
+                    this.login.store(LoginLaunch::Idle as u8, Ordering::SeqCst);
+                    this.publish(BrowserSignInState::Failed(error.to_string()));
+                }
+            }
+        });
+    }
+}
+
+fn account_browser(account_id: &str) -> Option<Arc<AccountBrowser>> {
+    ACCOUNT_BROWSERS
+        .lock()
+        .ok()?
+        .iter()
+        .find(|entry| entry.account_id == account_id)
+        .cloned()
+}
+
+/// The first account's browser profile name (Chrome or Firefox), which added accounts extend.
+fn primary_profile_name(config: &browser::Config) -> String {
+    Path::new(&config.profile)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| browser::PROFILE_NAME.to_owned())
+}
+
+/// Folder of an added account's browser profile, for deleting it with the account.
+pub fn account_profile_dir(account_id: &str) -> Option<std::path::PathBuf> {
+    let config = browser::Config::detect().ok()?;
+    let account = app_base::accounts::Account {
+        id: account_id.to_owned(),
+        ..app_base::accounts::Account::primary()
+    };
+    let name = account.profile_name(&primary_profile_name(&config));
+    Some(std::path::PathBuf::from(
+        account_config(config.with_profile_name(&name)).profile,
+    ))
+}
+
+/// An added account's browser profile lives where its browser may write: inside the snap's own
+/// folder for a snap browser (Ubuntu's Chromium and Firefox), which otherwise would open its
+/// default profile and collide with the first account's browser.
+fn account_config(config: browser::Config) -> browser::Config {
+    match std::env::var_os("HOME") {
+        Some(home) => config.in_snap_folder(Path::new(&home)),
+        None => config,
+    }
+}
+
+/// Starts the managed browser of an added account and returns its transport. A profile that does
+/// not exist yet opens the sign-in window at once, as the first account does on its first start.
+pub fn start_account(
+    account: &app_base::accounts::Account,
+    events: mpsc::UnboundedSender<BackendEvent>,
+) -> Arc<dyn session::Transport> {
+    let port = account.port.unwrap_or(browser::DEFAULT_PORT);
+    let endpoint = format!("http://127.0.0.1:{port}");
+    let config = match browser::Config::detect() {
+        Ok(config) => config,
+        Err(error) => {
+            log::warn!(
+                "Could not detect a browser for account {}: {error}",
+                account.id
+            );
+            let _ = events.send(BackendEvent::BrowserSignIn(BrowserSignInState::Failed(
+                error.to_string(),
+            )));
+            return Arc::new(session::CdpTransport::new(&endpoint));
+        }
+    };
+    let profile = account.profile_name(&primary_profile_name(&config));
+    let browser = browser::Browser::new(account_config(
+        config.with_profile_name(&profile).with_port(port),
+    ));
+    let entry = Arc::new(AccountBrowser {
+        account_id: account.id.clone(),
+        browser: browser.clone(),
+        events,
+        login: AtomicU8::new(LoginLaunch::Idle as u8),
+    });
+    if let Ok(mut browsers) = ACCOUNT_BROWSERS.lock() {
+        browsers.retain(|known| known.account_id != account.id);
+        browsers.push(entry.clone());
+    }
+    let (init_done_tx, init_done_rx) = watch::channel(false);
+    let headless_notify = Arc::new(Notify::new());
+    let supervisor_notify = headless_notify.clone();
+    entry.publish(BrowserSignInState::Opening);
+    app_base::runtime::handle().spawn(async move {
+        let first_run = !Path::new(&entry.browser.config().profile).exists();
+        let outcome = if first_run {
+            entry
+                .login
+                .store(LoginLaunch::Shown as u8, Ordering::SeqCst);
+            entry.browser.login_window().await
+        } else {
+            entry.browser.ensure_running().await
+        };
+        match &outcome {
+            Ok(()) => entry.publish(sign_in_after_browser_ready(
+                entry.browser.is_visible_managed(),
+            )),
+            Err(error) => {
+                log::warn!(
+                    "browser launch failed for account {}: {error}",
+                    entry.account_id
+                );
+                entry.publish(BrowserSignInState::Failed(error.to_string()));
+            }
+        }
+        let _ = init_done_tx.send(true);
+        app_base::runtime::handle().spawn(account_hide_after_login(
+            entry.clone(),
+            supervisor_notify.clone(),
+        ));
+        let mut watchdog =
+            browser::Watchdog::spawn(entry.browser.clone(), browser::WatchdogConfig::default());
+        while let Some(event) = watchdog.events.recv().await {
+            match event {
+                browser::BrowserEvent::LoginRequired => {
+                    if entry.browser.is_visible_managed() {
+                        entry.publish(BrowserSignInState::AwaitingSignIn);
+                    } else {
+                        entry.request_login_window(false);
+                    }
+                }
+                browser::BrowserEvent::Started | browser::BrowserEvent::Restarted => {
+                    if entry.browser.is_visible_managed() {
+                        entry.publish(BrowserSignInState::AwaitingSignIn);
+                    }
+                    supervisor_notify.notify_waiters();
+                }
+                browser::BrowserEvent::Hung | browser::BrowserEvent::Died => {}
+            }
+        }
+    });
+    Arc::new(LinuxTransport::new(
+        &endpoint,
+        browser,
+        init_done_rx,
+        headless_notify,
+        ParkClock::new(),
+    ))
+}
+
+/// Moves an added account's sign-in window back to headless once its Teams sign-in is done.
+async fn account_hide_after_login(entry: Arc<AccountBrowser>, headless_notify: Arc<Notify>) {
+    let mut tracker = HideAfterLogin::default();
+    loop {
+        tokio::time::sleep(HIDE_POLL).await;
+        if entry.browser.is_busy() || !entry.browser.is_visible_managed() {
+            tracker.reset();
+            continue;
+        }
+        let status = entry.browser.status().await.ok();
+        let teams_loaded = status.as_ref().is_some_and(|status| {
+            status.running
+                && status.mode == browser::Mode::Visible
+                && status.login_state == browser::LoginState::NotRequired
+                && status
+                    .tabs
+                    .iter()
+                    .any(|tab| tab.app == Some(browser::App::Teams) && !tab.parked)
+        });
+        let session_ready = teams_loaded && entry.browser.teams_sign_in_ready().await;
+        if tracker.step(status.as_ref(), session_ready) {
+            log::info!("Teams sign-in of account {} finished", entry.account_id);
+            entry.publish(BrowserSignInState::Finishing);
+            match entry.browser.headless().await {
+                Ok(()) => {
+                    entry.login.store(LoginLaunch::Idle as u8, Ordering::SeqCst);
+                    headless_notify.notify_waiters();
+                }
+                Err(error) => entry.publish(BrowserSignInState::Failed(error.to_string())),
+            }
+        }
+    }
+}
+
+/// What the first account does for its own browser, for an added account's backend events.
+pub fn note_account_event(account_id: &str, event: &BackendEvent) {
+    let Some(entry) = account_browser(account_id) else {
+        return;
+    };
+    match event {
+        BackendEvent::Connection(
+            crate::backend::ConnectionState::Online
+            | crate::backend::ConnectionState::UnsupportedAccount,
+        ) => {
+            entry.login.store(LoginLaunch::Idle as u8, Ordering::SeqCst);
+            entry.publish(BrowserSignInState::Idle);
+        }
+        BackendEvent::Connection(crate::backend::ConnectionState::LoginRequired) => {
+            entry.request_login_window(false);
+        }
+        _ => {}
+    }
+}
+
+/// The banner's sign-in action for any account: the first account's window or an added one's.
+pub fn request_login_window_for(account_id: &str, force: bool) {
+    if account_id == app_base::accounts::PRIMARY_ID {
+        request_login_window(force);
+    } else if let Some(entry) = account_browser(account_id) {
+        entry.request_login_window(force);
+    }
+}
+
+fn stop_account_browsers() {
+    let browsers: Vec<Arc<AccountBrowser>> = ACCOUNT_BROWSERS
+        .lock()
+        .map(|browsers| browsers.clone())
+        .unwrap_or_default();
+    if browsers.is_empty() {
+        return;
+    }
+    let runtime = app_base::runtime::handle();
+    let stops: Vec<_> = browsers
+        .into_iter()
+        .map(|entry| runtime.spawn(async move { entry.browser.stop().await }))
+        .collect();
+    let _ = runtime.block_on(async move {
+        tokio::time::timeout(STOP_TIMEOUT, async {
+            for stop in stops {
+                let _ = stop.await;
+            }
+        })
+        .await
     });
 }
 

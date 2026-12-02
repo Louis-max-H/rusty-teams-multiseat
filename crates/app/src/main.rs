@@ -3,6 +3,7 @@
     windows_subsystem = "windows"
 )]
 
+mod account_runtime;
 mod active_appearance;
 mod active_locale;
 mod agent_direct;
@@ -37,11 +38,11 @@ use directories::ProjectDirs;
 use gpui_kit::*;
 use store::Store;
 
-use crate::app_state::{AppState, Mode};
+use crate::app_state::Mode;
 use crate::call::remote_command::{
     ADMIT_ALL_FLAG, CALL_FLAG, HANG_UP_FLAG, JOIN_FLAG, RemoteCommand, UNMUTE_FLAG,
 };
-use views::shell::{AppShell, OpenTarget, Startup, bind_keys};
+use views::shell::{OpenTarget, Startup, bind_keys};
 
 const LINUX_APP_ID: &str = "rusty-teams";
 const VERSION_MARKER: &str = concat!("teams-build:", env!("TEAMS_BUILD_VERSION"));
@@ -72,6 +73,7 @@ struct Arguments {
     demo_sync: Option<Duration>,
     remote_command: Option<RemoteCommand>,
     refused_org: Option<String>,
+    duplicate_account: Option<String>,
 }
 
 fn parse_arguments() -> Arguments {
@@ -115,6 +117,7 @@ fn parse_arguments() -> Arguments {
                 arguments.open_target = input.next().map(OpenTarget::Conversation)
             }
             app_base::orgs::REFUSED_ORG_FLAG => arguments.refused_org = input.next(),
+            crate::workspace::DUPLICATE_ACCOUNT_FLAG => arguments.duplicate_account = input.next(),
             "--open-channel" => {
                 arguments.open_target = input
                     .next()
@@ -181,7 +184,7 @@ fn main_window_options(cx: &App) -> WindowOptions {
 const STORE_OPEN_ATTEMPTS: u32 = 20;
 const STORE_OPEN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
 
-fn open_store(path: &std::path::Path) -> Store {
+pub(crate) fn open_store(path: &std::path::Path) -> Store {
     for _ in 1..STORE_OPEN_ATTEMPTS {
         match Store::open(path) {
             Ok(store) => return store,
@@ -246,6 +249,29 @@ fn main() {
     if arguments.demo {
         inline_video::configure(std::env::temp_dir().join(DEMO_WEBVIEW_FOLDER));
     }
+    // A fixed database or debug endpoint is one account; so is a run without a data folder.
+    let data_root = app_base::support::local_data_dir();
+    let accounts_path =
+        (!arguments.demo && arguments.database.is_none() && arguments.endpoint.is_none())
+            .then(app_base::accounts::Accounts::path)
+            .flatten();
+    let (accounts, mut demo_runtimes) = if arguments.demo {
+        let (accounts, runtimes) = account_runtime::demo_accounts();
+        (accounts, runtimes)
+    } else {
+        let mut accounts = accounts_path
+            .as_deref()
+            .map(app_base::accounts::Accounts::load)
+            .unwrap_or_default();
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let (Some(root), Some(path)) = (&data_root, &accounts_path)
+            && !accounts.removed.is_empty()
+        {
+            accounts.delete_removed(root, linux_browser::account_profile_dir);
+            let _ = accounts.save(path);
+        }
+        (accounts, Vec::new())
+    };
     let orgs = if arguments.demo {
         app_base::orgs::Orgs::default()
     } else {
@@ -254,17 +280,14 @@ fn main() {
             .unwrap_or_default()
     };
     let store = if arguments.demo {
-        let store = Store::open_in_memory().expect("in-memory store");
-        demo::seed(&store);
-        store
+        demo_runtimes.remove(0).store
     } else {
         let path = arguments
             .database
             .clone()
             .unwrap_or_else(|| data_path(&orgs.database_file()));
-        open_store(&path)
+        Arc::new(open_store(&path))
     };
-    let store = Arc::new(store);
     let stored_diag = store
         .meta(diagnostics::DIAGNOSTICS_SETTING_KEY)
         .ok()
@@ -286,6 +309,7 @@ fn main() {
         app_base::ui_locale::tr("auth.sign_in")
     );
     let user_input = user_activity::UserInput::new();
+    let activity = (!arguments.demo).then(|| user_activity::track(user_input.clone()));
     let receiver = (!arguments.demo).then(|| {
         let (ui_events, ui_receiver) = tokio::sync::mpsc::unbounded_channel();
         #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -308,13 +332,13 @@ fn main() {
         );
         #[cfg(not(windows))]
         let transport = transport(arguments.endpoint.as_deref(), arguments.database.as_deref());
-        let activity = user_activity::track(user_input.clone());
         let guest_tenant = orgs.active_guest().map(|org| org.id.clone());
         let mut backend_events = backend::start(
+            app_base::accounts::PRIMARY_ID.to_owned(),
             store.clone(),
             transport,
             !arguments.read_only,
-            activity,
+            activity.clone().expect("activity outside demo"),
             guest_tenant,
             arguments.refused_org.clone(),
         );
@@ -327,8 +351,46 @@ fn main() {
         });
         ui_receiver
     });
+    let mut runtimes = vec![account_runtime::AccountRuntime {
+        account: accounts.list[0].clone(),
+        store: store.clone(),
+        orgs: orgs.clone(),
+        orgs_path: (!arguments.demo).then(app_base::orgs::Orgs::path).flatten(),
+        receiver,
+    }];
+    runtimes.extend(demo_runtimes);
+    // Added accounts need a browser of their own; Windows would need one WebView2 host per account.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if let (Some(root), Some(activity)) = (&data_root, &activity)
+        && accounts_path.is_some()
+    {
+        for account in accounts.list.iter().filter(|account| !account.is_primary()) {
+            runtimes.push(account_runtime::start_added_account(
+                account,
+                root,
+                !arguments.read_only,
+                activity.clone(),
+            ));
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let _ = (&data_root, &activity);
+    let focused_id = accounts
+        .focused
+        .clone()
+        .filter(|id| runtimes.iter().any(|runtime| runtime.account.id == *id))
+        .unwrap_or_else(|| app_base::accounts::PRIMARY_ID.to_owned());
+    let focused_store = runtimes
+        .iter()
+        .find(|runtime| runtime.account.id == focused_id)
+        .map(|runtime| runtime.store.clone())
+        .unwrap_or_else(|| store.clone());
+    let focused_accent = accounts
+        .get(&focused_id)
+        .and_then(app_base::accounts::Account::color)
+        .map(|color| color.rgb);
 
-    let startup_zoom = appearance::load(&store).zoom;
+    let startup_zoom = appearance::load(&focused_store).zoom;
     let platform = zoom::wrap(gpui_kit::platform::current_platform(false), startup_zoom);
     let mut application = Application::with_platform(platform);
     if let Ok(http_client) = reqwest_client::ReqwestClient::user_agent(HTTP_USER_AGENT) {
@@ -362,20 +424,43 @@ fn main() {
             })
             .detach();
             theme::load_fonts(cx);
-            active_appearance::install(&store, cx);
+            theme::set_active_accent(focused_accent);
+            active_appearance::install(&focused_store, cx);
             active_locale::install(&store, cx);
             theme::apply(cx);
             #[cfg(target_os = "macos")]
             app_menu::bind_keys(cx);
             bind_keys(cx);
-            let state = cx.new(|_| {
-                let mut state = AppState::new(store, mode);
-                state.start_on_channels = arguments.channels_tab;
-                state.orgs = orgs;
-                state.refused_org = arguments.refused_org.clone();
-                state
+            let workspace = cx
+                .new(|_| crate::workspace::Workspace::new(accounts.clone(), accounts_path.clone()));
+            cx.set_global(crate::workspace::WorkspaceHandle(workspace.clone()));
+            let mut primary_state = None;
+            for runtime in runtimes {
+                let account = runtime.account.clone();
+                let state =
+                    account_runtime::spawn_state(runtime, mode, arguments.refused_org.clone(), cx);
+                if account.is_primary() {
+                    primary_state = Some(state.clone());
+                }
+                workspace.update(cx, |workspace, cx| workspace.add_entry(account, state, cx));
+            }
+            let state = primary_state.expect("first account state");
+            let focused_state = workspace
+                .read(cx)
+                .state_of(&focused_id)
+                .unwrap_or_else(|| state.clone());
+            focused_state.update(cx, |focused, _| {
+                focused.start_on_channels = arguments.channels_tab
             });
-            views::shell::install_globals(&state, user_input, cx);
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            install_account_starter(
+                mode,
+                activity.clone(),
+                data_root.clone(),
+                !arguments.read_only,
+                cx,
+            );
+            views::shell::install_globals(&focused_state, user_input, cx);
             #[cfg(target_os = "macos")]
             app_menu::install(state.clone(), cx);
             agent_api::init(state.read(cx).store.clone(), arguments.demo, cx);
@@ -383,27 +468,17 @@ fn main() {
             agent_direct::install(state.clone(), cx);
             if arguments.demo {
                 demo::start_session(&state, cx);
+                if let Some(second) = workspace.read(cx).state_of(demo_second_account::ACCOUNT_ID) {
+                    second.update(cx, |second, cx| {
+                        demo_second_account::seed_directory(second);
+                        cx.emit(app_state::AppEvent::Directory);
+                    });
+                }
             }
-            if let Some(mut receiver) = receiver {
-                let state = state.clone();
-                cx.spawn(async move |cx| {
-                    while let Some(event) = receiver.recv().await {
-                        let kind = event.kind();
-                        let started = std::time::Instant::now();
-                        #[cfg(any(target_os = "linux", target_os = "macos"))]
-                        linux_browser::note_backend_event(&event);
-                        #[cfg(any(target_os = "linux", target_os = "macos"))]
-                        if let backend::BackendEvent::GuestOrgRefused(tenant_id) = &event
-                            && !state.read_with(cx, |state, _| state.call.is_some())
-                            && linux_browser::request_guest_sign_in(tenant_id)
-                        {
-                            continue;
-                        }
-                        state.update(cx, |state, cx| state.apply(event, cx));
-                        app_base::diagnostics::record_if_slow(&kind, started.elapsed());
-                    }
-                })
-                .detach();
+            if let Some(label) = arguments.duplicate_account.clone() {
+                let text =
+                    crate::i18n::tr("accounts.duplicate_removed").replace("%{account}", &label);
+                state.update(cx, |state, cx| state.raise_notice(text, None, cx));
             }
 
             // The main window decides when to quit (see `main_window`): closing it into
@@ -422,10 +497,18 @@ fn main() {
             main_window::install(
                 move |cx| {
                     let (open_target, startup) = first_open.take().unwrap_or_default();
-                    let state = state.clone();
+                    let workspace = workspace.clone();
                     let opened =
                         gpui_kit::open_window(main_window_options(cx), cx, move |window, cx| {
-                            cx.new(|cx| AppShell::new(state, open_target, startup, window, cx))
+                            cx.new(|cx| {
+                                views::accounts_shell::AccountsShell::new(
+                                    workspace,
+                                    open_target,
+                                    startup,
+                                    window,
+                                    cx,
+                                )
+                            })
                         });
                     match opened {
                         Ok((handle, _)) => Some(handle.into()),
@@ -467,4 +550,24 @@ fn main() {
     linux_browser::stop();
     #[cfg(windows)]
     updater::exit_now();
+}
+
+/// Lets the account menu start an added account while the app runs.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn install_account_starter(
+    mode: Mode,
+    activity: Option<tokio::sync::watch::Receiver<bool>>,
+    root: Option<PathBuf>,
+    ringable: bool,
+    cx: &mut App,
+) {
+    let (Some(activity), Some(root)) = (activity, root) else {
+        return;
+    };
+    let start = move |account: &app_base::accounts::Account, cx: &mut App| {
+        let runtime =
+            account_runtime::start_added_account(account, &root, ringable, activity.clone());
+        Some(account_runtime::spawn_state(runtime, mode, None, cx))
+    };
+    cx.set_global(crate::workspace::AccountStarter(std::rc::Rc::new(start)));
 }

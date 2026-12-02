@@ -2277,3 +2277,61 @@ regional:
     us:
       en: United States
       de: Vereinigte Staaten
+accounts:
+  add:
+    en: Add another account
+    de: Weiteres Konto hinzufügen
+  all:
+    en: All accounts
+    de: Alle Konten
+  new_account:
+    en: New account
+    de: Neues Konto
+  nav:
+    en: Accounts
+    de: Konten
+  intro:
+    en: "Accounts signed in side by side in this window. Each account keeps its own sign-in, cache and settings."
+    de: "Konten, die nebeneinander in diesem Fenster angemeldet sind. Jedes Konto hat eigene Anmeldung, Cache und Einstellungen."
+  first:
+    en: First account
+    de: Erstes Konto
+  color:
+    en: Colour
+    de: Farbe
+  color_default:
+    en: Theme colour
+    de: Designfarbe
+  color_blue:
+    en: Blue
+    de: Blau
+  color_green:
+    en: Green
+    de: Grün
+  color_purple:
+    en: Purple
+    de: Lila
+  color_orange:
+    en: Orange
+    de: Orange
+  color_teal:
+    en: Teal
+    de: Petrol
+  color_pink:
+    en: Pink
+    de: Pink
+  remove:
+    en: Remove account
+    de: Konto entfernen
+  remove_title:
+    en: "Remove %{account}?"
+    de: "%{account} entfernen?"
+  remove_body:
+    en: "Rusty Teams restarts and deletes this account's cache and browser sign-in on this computer. Nothing changes in the Teams account."
+    de: "Rusty Teams startet neu und löscht Cache und Browser-Anmeldung dieses Kontos auf diesem Computer. Im Teams-Konto ändert sich nichts."
+  duplicate_removed:
+    en: "%{account} is already signed in here, so the second sign-in was removed."
+    de: "%{account} ist hier bereits angemeldet, daher wurde die zweite Anmeldung entfernt."
+  settings_for:
+    en: Account
+    de: Konto

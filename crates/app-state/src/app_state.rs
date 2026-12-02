@@ -142,8 +142,12 @@ pub struct AppState {
     pub collapsed: HashSet<String>,
     pub expanded_lists: HashSet<String>,
     pub start_on_channels: bool,
+    /// Id of the signed-in account this state belongs to (`accounts.json`); the first account is `primary`.
+    pub account_id: String,
     /// The account's organizations and the one this window shows.
     pub orgs: app_base::orgs::Orgs,
+    /// Where this account's org list is saved; `None` in demo.
+    pub orgs_path: Option<std::path::PathBuf>,
     /// Chats with new messages per org that is not open, for the account menu badge.
     pub org_unread: HashMap<String, HashSet<String>>,
     /// Tenant id of the guest org this start left because Microsoft refused its sign-in; told once online.
@@ -308,6 +312,10 @@ impl AppState {
         cx.notify();
     }
 
+    pub fn is_primary_account(&self) -> bool {
+        self.account_id == app_base::accounts::PRIMARY_ID
+    }
+
     pub fn new(store: Arc<Store>, mode: Mode) -> Self {
         let sidebar = store.sidebar().unwrap_or_default();
         let speed_dial = crate::call::speed_dial::load(&store);
@@ -341,7 +349,9 @@ impl AppState {
             collapsed: HashSet::new(),
             expanded_lists: HashSet::new(),
             start_on_channels: false,
+            account_id: app_base::accounts::PRIMARY_ID.to_owned(),
             orgs: app_base::orgs::Orgs::default(),
+            orgs_path: (!mode.demo).then(app_base::orgs::Orgs::path).flatten(),
             org_unread: HashMap::new(),
             refused_org: None,
             org_restart_failure_shown: false,
@@ -1252,7 +1262,10 @@ impl AppState {
                 self.on_thread_changed(&conversation_id, cx)
             }
             BackendEvent::Engine(engine) => {
-                crate::agent_api::engine_ready(engine.clone(), cx);
+                // Agents and MCP tools act on the first account.
+                if self.is_primary_account() {
+                    crate::agent_api::engine_ready(engine.clone(), cx);
+                }
                 self.engine = Some(engine);
                 self.run_pending_calendar_load(cx);
                 self.load_work_hours(cx);

@@ -52,7 +52,9 @@ impl AppState {
         let bundle = self.create_support_bundle()?;
         let url = self.github_issue_url_for_bundle(&bundle);
         let folder = bundle.directory.clone();
-        crate::external_browser::open_url(cx, &self.store, &url);
+        let store =
+            crate::workspace::Workspace::app_store(cx).unwrap_or_else(|| self.store.clone());
+        crate::external_browser::open_url(cx, &store, &url);
         let action = NoticeAction::new("Open folder", move |_, _| {
             crate::downloads::reveal_in_file_manager(&folder);
         });
@@ -73,7 +75,9 @@ impl AppState {
 
     pub fn set_diagnostics_enabled(&mut self, on: bool, cx: &mut Context<Self>) {
         app_base::diagnostics::set_enabled(on);
-        let _ = self.store.set_meta(
+        let store =
+            crate::workspace::Workspace::app_store(cx).unwrap_or_else(|| self.store.clone());
+        let _ = store.set_meta(
             app_base::diagnostics::DIAGNOSTICS_SETTING_KEY,
             if on { "1" } else { "0" },
         );

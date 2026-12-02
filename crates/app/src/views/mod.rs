@@ -1,3 +1,4 @@
+pub mod accounts_shell;
 pub mod actions;
 pub mod activity_panel;
 pub mod adaptive_card;

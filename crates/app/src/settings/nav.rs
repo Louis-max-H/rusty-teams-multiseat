@@ -9,8 +9,9 @@ use crate::settings_section::SettingsSection;
 use crate::theme;
 use crate::views::widgets::icon;
 
-pub const TEAMS_GROUP: [SettingsSection; 8] = [
+pub const TEAMS_GROUP: [SettingsSection; 9] = [
     SettingsSection::General,
+    SettingsSection::Accounts,
     SettingsSection::Notifications,
     SettingsSection::Appearance,
     SettingsSection::Chats,
@@ -125,6 +126,11 @@ fn search_terms(section: SettingsSection) -> Vec<String> {
             "support".to_owned(),
         ],
         SettingsSection::About => vec!["Version".to_owned(), "Build".to_owned()],
+        SettingsSection::Accounts => vec![
+            tr("accounts.add"),
+            tr("accounts.color"),
+            tr("accounts.remove"),
+        ],
     }
 }
 
@@ -159,6 +165,7 @@ pub fn label(section: SettingsSection) -> String {
         SettingsSection::Mcp => tr("settings.nav.mcp"),
         SettingsSection::Help => tr("settings.nav.help"),
         SettingsSection::About => tr("settings.nav.about"),
+        SettingsSection::Accounts => tr("accounts.nav"),
     }
 }
 
@@ -176,6 +183,7 @@ fn icon_name(section: SettingsSection) -> IconName {
         SettingsSection::Mcp => IconName::Plug,
         SettingsSection::Help => IconName::BookOpen,
         SettingsSection::About => IconName::Info,
+        SettingsSection::Accounts => IconName::CircleUser,
     }
 }
 
@@ -201,6 +209,7 @@ fn element_id(section: SettingsSection) -> &'static str {
         SettingsSection::Mcp => "settings-nav-mcp",
         SettingsSection::Help => "settings-nav-help",
         SettingsSection::About => "settings-nav-about",
+        SettingsSection::Accounts => "settings-nav-accounts",
     }
 }
 

@@ -99,15 +99,7 @@ impl AppState {
             }
             return;
         }
-        match std::env::current_exe().and_then(|exe| {
-            std::process::Command::new(exe)
-                .args(app_base::start_flags::current_restart_arguments(added))
-                .env(
-                    app_base::updater::RELAUNCH_ENV,
-                    std::process::id().to_string(),
-                )
-                .spawn()
-        }) {
+        match relaunch(added) {
             Ok(_) => {
                 self.orgs = next;
                 cx.quit()
@@ -132,7 +124,7 @@ impl AppState {
         if self.mode.demo {
             return false;
         }
-        let saved = Orgs::path().map(|path| orgs.save(&path));
+        let saved = self.orgs_path.as_deref().map(|path| orgs.save(path));
         if let Some(Err(error)) = &saved {
             crate::diagnostics::record(format!(
                 "orgs: {} not saved: {error}",
@@ -141,4 +133,17 @@ impl AppState {
         }
         matches!(saved, Some(Ok(())))
     }
+}
+
+/// Starts a new process with the current start flags plus `added`; the caller quits this one.
+pub(crate) fn relaunch(added: Option<(&str, &str)>) -> std::io::Result<()> {
+    let exe = std::env::current_exe()?;
+    std::process::Command::new(exe)
+        .args(app_base::start_flags::current_restart_arguments(added))
+        .env(
+            app_base::updater::RELAUNCH_ENV,
+            std::process::id().to_string(),
+        )
+        .spawn()
+        .map(|_| ())
 }

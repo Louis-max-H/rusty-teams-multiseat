@@ -248,7 +248,9 @@ impl AppState {
 
     pub fn reopen_google_connect(&mut self, cx: &mut Context<Self>) {
         if let Some(url) = self.google_connect_pending.clone() {
-            crate::external_browser::open_url(cx, &self.store, &url);
+            let store =
+                crate::workspace::Workspace::app_store(cx).unwrap_or_else(|| self.store.clone());
+            crate::external_browser::open_url(cx, &store, &url);
         }
     }
 
@@ -307,7 +309,9 @@ impl AppState {
                         return false;
                     }
                     state.google_connect_pending = Some(authorize_url.clone());
-                    crate::external_browser::open_url(cx, &state.store, &authorize_url);
+                    let store = crate::workspace::Workspace::app_store(cx)
+                        .unwrap_or_else(|| state.store.clone());
+                    crate::external_browser::open_url(cx, &store, &authorize_url);
                     state.changed(cx);
                     true
                 })

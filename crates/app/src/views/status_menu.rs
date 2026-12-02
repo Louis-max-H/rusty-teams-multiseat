@@ -202,6 +202,7 @@ fn status_menu(
             header(&header_context, cx)
         }))
         .separator();
+    let popup = account_items(popup, window, cx);
     org_items(popup, &context.app, cx)
         .submenu_with_icon(
             Some(status_icon(context.summary.presence)),
@@ -220,6 +221,196 @@ fn status_menu(
                 }),
         )
 }
+
+/// One row per signed-in account with its colour and unread chats, the shown one checked, then
+/// "Add another account". Picking an account shows its conversations in this window.
+fn account_items(popup: PopupMenu, window: &mut Window, cx: &mut Context<PopupMenu>) -> PopupMenu {
+    let Some(workspace) = crate::workspace::Workspace::handle(cx) else {
+        return popup;
+    };
+    let rows: Vec<AccountRow> = {
+        let workspace = workspace.read(cx);
+        workspace
+            .entries()
+            .iter()
+            .map(|entry| AccountRow {
+                id: entry.account.id.clone(),
+                label: account_label(&entry.account),
+                color: account_color(&entry.account),
+                focused: entry.account.id == workspace.focused_id(),
+                unread: crate::sidebar_model::unread_chat_count(
+                    &entry.state.read(cx).sidebar.chats,
+                ),
+            })
+            .collect()
+    };
+    let several = rows.len() > 1;
+    let popup = if several {
+        rows.into_iter().fold(popup, |popup, row| {
+            let workspace = workspace.clone();
+            let AccountRow {
+                id,
+                label,
+                color,
+                focused,
+                unread,
+            } = row;
+            popup.item(
+                PopupMenuItem::element(move |_, _| {
+                    h_flex()
+                        .w_full()
+                        .gap(px(8.))
+                        .items_center()
+                        .child(account_dot(color))
+                        .child(div().flex_1().min_w_0().truncate().child(label.clone()))
+                        .when(unread > 0 && !focused, |row| {
+                            row.child(count_badge(unread, false))
+                        })
+                })
+                .checked(focused)
+                .on_click(move |_, _, cx| {
+                    workspace.update(cx, |workspace, cx| workspace.focus(&id, cx));
+                }),
+            )
+        })
+    } else {
+        popup
+    };
+    let popup = if several {
+        popup.item(color_item(&workspace, window, cx))
+    } else {
+        popup
+    };
+    let can_add = cfg!(any(target_os = "linux", target_os = "macos"))
+        && !workspace
+            .read(cx)
+            .focused_state()
+            .is_some_and(|state| state.read(cx).mode.demo);
+    let popup = if can_add {
+        let workspace = workspace.clone();
+        popup.item(
+            PopupMenuItem::new(tr("accounts.add"))
+                .icon(menu_icon(IconName::Plus))
+                .on_click(move |_, _, cx| {
+                    workspace.update(cx, |workspace, cx| workspace.add_account(cx));
+                }),
+        )
+    } else {
+        popup
+    };
+    if several || can_add {
+        popup.separator()
+    } else {
+        popup
+    }
+}
+
+/// "Colour" with the colours for the shown account: its chat bars, message box and accent.
+fn color_item(
+    workspace: &Entity<crate::workspace::Workspace>,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenuItem {
+    let (account_id, current) = {
+        let read = workspace.read(cx);
+        let account = read.focused_account();
+        (
+            read.focused_id().to_owned(),
+            account.and_then(|account| account.color.clone()),
+        )
+    };
+    let workspace = workspace.clone();
+    let submenu = PopupMenu::build(window, cx, move |menu, _, _| {
+        std::iter::once(None)
+            .chain(app_base::accounts::COLORS.iter().map(|color| Some(*color)))
+            .fold(menu, |menu, color| {
+                let workspace = workspace.clone();
+                let account_id = account_id.clone();
+                let color_id = color.map(|color| color.id);
+                let label = match color_id {
+                    Some(id) => tr(&format!("accounts.color_{id}")),
+                    None => tr("accounts.color_default"),
+                };
+                let dot = theme::color(color.map_or_else(theme::scheme_accent, |color| color.rgb));
+                menu.item(
+                    PopupMenuItem::element(move |_, _| {
+                        h_flex()
+                            .gap(px(8.))
+                            .items_center()
+                            .child(account_dot(dot))
+                            .child(label.clone())
+                    })
+                    .checked(current.as_deref() == color_id)
+                    .on_click(move |_, _, cx| {
+                        workspace.update(cx, |workspace, cx| {
+                            workspace.set_color(&account_id, color_id, cx)
+                        });
+                    }),
+                )
+            })
+    });
+    PopupMenuItem::submenu(tr("accounts.color"), submenu).icon(menu_icon(IconName::Palette))
+}
+
+struct AccountRow {
+    id: String,
+    label: String,
+    color: Hsla,
+    focused: bool,
+    unread: u32,
+}
+
+/// The account's name for menus: email, else name, else "New account" while it signs in.
+pub(crate) fn account_label(account: &app_base::accounts::Account) -> String {
+    let label = account.label();
+    if label.is_empty() {
+        tr("accounts.new_account")
+    } else {
+        label.to_owned()
+    }
+}
+
+/// The account's short name for chips and section headers, or "New account" while it signs in.
+pub(crate) fn account_short_label(account: &app_base::accounts::Account) -> String {
+    let label = account.short_label();
+    if label.is_empty() {
+        tr("accounts.new_account")
+    } else {
+        label.to_owned()
+    }
+}
+
+/// The account's colour, or the colour scheme's own accent when it has none. Never the window's
+/// current accent: that follows the shown account and would paint every account alike.
+pub(crate) fn account_color(account: &app_base::accounts::Account) -> Hsla {
+    theme::color(
+        account
+            .color()
+            .map(|color| color.rgb)
+            .unwrap_or_else(theme::scheme_accent),
+    )
+}
+
+/// The colour of the account `account_id` belongs to, only when several accounts share the
+/// window: rows, toasts and the message box show whose they are.
+pub(crate) fn account_marker(account_id: &str, cx: &App) -> Option<Hsla> {
+    let workspace = crate::workspace::Workspace::handle(cx)?;
+    let workspace = workspace.read(cx);
+    if !workspace.has_several() {
+        return None;
+    }
+    workspace.account(account_id).map(account_color)
+}
+
+pub(crate) fn account_dot(color: Hsla) -> Div {
+    div()
+        .size(px(ACCOUNT_DOT_SIZE))
+        .flex_none()
+        .rounded_full()
+        .bg(color)
+}
+
+const ACCOUNT_DOT_SIZE: f32 = 10.;
 
 /// One row per organization of the account, the open one checked and the others with their
 /// count of chats with new messages; picking another org restarts on it.

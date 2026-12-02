@@ -13,7 +13,7 @@ use super::help::HelpView;
 use super::mcp::McpView;
 use super::nav::{NavLayout, NavSearch, first_match, label, matches, render_nav};
 use super::rows::ROW_INSET;
-use super::{about, appearance, calendar, calls, chats, general, notifications};
+use super::{about, accounts, appearance, calendar, calls, chats, general, notifications};
 use crate::agents::AgentsSettings;
 use crate::app_state::AppState;
 use crate::notify::NotificationCenter;
@@ -76,7 +76,7 @@ pub struct SettingsDialog {
     body_scroll: ScrollHandle,
     focus_handle: FocusHandle,
     search: Entity<InputState>,
-    _subscriptions: [Subscription; 3],
+    _subscriptions: [Subscription; 4],
 }
 
 impl EventEmitter<SettingsDialogEvent> for SettingsDialog {}
@@ -93,6 +93,10 @@ impl SettingsDialog {
         let subscriptions = [
             cx.observe(&center, |_, _, cx| cx.notify()),
             cx.observe(&app, |_, _, cx| cx.notify()),
+            match crate::workspace::Workspace::handle(cx) {
+                Some(workspace) => cx.observe(&workspace, |_, _, cx| cx.notify()),
+                None => cx.observe(&app, |_, _, cx| cx.notify()),
+            },
             cx.subscribe_in(
                 &search,
                 window,
@@ -251,6 +255,7 @@ impl SettingsDialog {
                 .clone()
                 .map_or_else(|| div().into_any_element(), |view| view.into_any_element()),
             SettingsSection::About => about::render().into_any_element(),
+            SettingsSection::Accounts => accounts::render(cx).into_any_element(),
         }
     }
 
@@ -275,6 +280,7 @@ impl SettingsDialog {
                     .text_color(theme::text())
                     .child(label(self.section)),
             )
+            .children(self.account_picker(cx))
             .child(
                 div()
                     .id("settings-close")
@@ -290,6 +296,92 @@ impl SettingsDialog {
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(SettingsDialogEvent::Close)))
                     .child(icon(IconName::X, 16., theme::text_muted())),
             )
+    }
+}
+
+/// Sections whose settings belong to one account; the others are the app's.
+fn account_scoped(section: SettingsSection) -> bool {
+    matches!(
+        section,
+        SettingsSection::Notifications
+            | SettingsSection::Appearance
+            | SettingsSection::Chats
+            | SettingsSection::Calls
+            | SettingsSection::Calendar
+            | SettingsSection::CalendarAccounts
+    )
+}
+
+const ACCOUNT_PICKER_WIDTH: f32 = 220.;
+
+impl SettingsDialog {
+    /// With several accounts, which account an account's section shows, and a way to another one.
+    fn account_picker(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !account_scoped(self.section) {
+            return None;
+        }
+        let workspace = crate::workspace::Workspace::handle(cx)?;
+        let own_id = self.app.read(cx).account_id.clone();
+        let (accounts, current) = {
+            let read = workspace.read(cx);
+            if !read.has_several() {
+                return None;
+            }
+            let accounts: Vec<app_base::accounts::Account> = read
+                .entries()
+                .iter()
+                .map(|entry| entry.account.clone())
+                .collect();
+            let current = read.account(&own_id).cloned()?;
+            (accounts, current)
+        };
+        let dialog = cx.entity().downgrade();
+        let section = self.section;
+        let choices = accounts
+            .into_iter()
+            .map(|account| {
+                let (workspace, dialog) = (workspace.clone(), dialog.clone());
+                let checked = account.id == own_id;
+                let account_id = account.id.clone();
+                super::rows::Choice::new(
+                    crate::views::status_menu::account_label(&account),
+                    checked,
+                    move |cx| {
+                        if checked {
+                            return;
+                        }
+                        if let Some(dialog) = dialog.upgrade() {
+                            dialog.update(cx, |_, cx| cx.emit(SettingsDialogEvent::Close));
+                        }
+                        workspace.update(cx, |workspace, cx| workspace.focus(&account_id, cx));
+                        if let Some(state) = workspace.read(cx).state_of(&account_id) {
+                            state.update(cx, |state, cx| state.open_settings(section, cx));
+                        }
+                    },
+                )
+            })
+            .collect();
+        Some(
+            h_flex()
+                .flex_none()
+                .mr(px(8.))
+                .gap(px(8.))
+                .items_center()
+                .text_size(px(12.))
+                .text_color(theme::text_muted())
+                .child(crate::views::status_menu::account_dot(
+                    crate::views::status_menu::account_color(&current),
+                ))
+                .child(crate::i18n::tr("accounts.settings_for"))
+                .child(super::rows::select_with_width(
+                    "settings-account-picker",
+                    crate::views::status_menu::account_label(&current),
+                    ACCOUNT_PICKER_WIDTH,
+                    false,
+                    choices,
+                ))
+                .into_any_element(),
+        )
     }
 }
 

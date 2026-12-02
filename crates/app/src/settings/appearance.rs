@@ -50,7 +50,9 @@ pub fn render(app: &Entity<AppState>, cx: &App) -> Div {
         .map(|pref| {
             let app = app.clone();
             Choice::new(language_label(pref), pref == locale_pref, move |cx| {
-                let store = app.read(cx).store.clone();
+                // The language is the app's, kept with the first account.
+                let store = crate::workspace::Workspace::app_store(cx)
+                    .unwrap_or_else(|| app.read(cx).store.clone());
                 active_locale::set_preference(pref, &store, cx);
             })
         })
