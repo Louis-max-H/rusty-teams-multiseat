@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex};
 
 use chatsvc::{ChatListing, UserProfile, UserProfiles};
@@ -19,10 +19,16 @@ use crate::remote::{ChatsPage, RemotePage};
 const THREADS_IN_FLIGHT: usize = 6;
 const OLDER_PAGE_MARKER: &str = "chatsvc:older";
 
-/// Profiles looked up so far; `None` when the directory does not know the id, such as a bot.
-static PROFILES: LazyLock<Mutex<HashMap<String, Option<UserProfile>>>> =
+/// Profiles found so far, by user id. A profile is the same person whichever account found it.
+static PROFILES: LazyLock<Mutex<HashMap<String, UserProfile>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
-static EXTERNAL: LazyLock<Mutex<HashMap<String, Option<String>>>> =
+/// Ids each directory scope (account and tenant, see `Session::directory_scope`) has looked up,
+/// found or not. An id looked up without a profile is one that directory does not know, such as a bot.
+static LOOKED_UP: LazyLock<Mutex<HashSet<(String, String)>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+/// People found outside the asking account's organization, by scope and user id. Whether someone
+/// is external depends on the account that asks.
+static EXTERNAL: LazyLock<Mutex<HashMap<(String, String), Option<String>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static TENANTS: LazyLock<Mutex<HashMap<String, String>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -231,11 +237,12 @@ impl<'a> NativeChats<'a> {
     }
 
     async fn learn_profiles(&self, user_ids: &[String]) {
+        let scope = self.session.directory_scope();
         let unknown: Vec<String> = {
-            let known = PROFILES.lock().unwrap();
+            let looked_up = LOOKED_UP.lock().unwrap();
             let mut unknown: Vec<String> = user_ids
                 .iter()
-                .filter(|user_id| !known.contains_key(*user_id))
+                .filter(|user_id| !looked_up.contains(&(scope.clone(), (*user_id).clone())))
                 .cloned()
                 .collect();
             unknown.sort();
@@ -259,27 +266,36 @@ impl<'a> NativeChats<'a> {
         {
             let mut external = EXTERNAL.lock().unwrap();
             for profile in &federated {
-                external.insert(profile.user_id.clone(), profile.tenant_name.clone());
+                external.insert(
+                    (scope.clone(), profile.user_id.clone()),
+                    profile.tenant_name.clone(),
+                );
             }
             profiles.extend(federated);
         }
-        let mut known = PROFILES.lock().unwrap();
+        let mut looked_up = LOOKED_UP.lock().unwrap();
         for user_id in unknown {
-            known.insert(user_id, None);
+            looked_up.insert((scope.clone(), user_id));
         }
+        let mut known = PROFILES.lock().unwrap();
         for profile in profiles {
-            known.insert(profile.user_id.clone(), Some(profile));
+            known.insert(profile.user_id.clone(), profile);
         }
     }
 
     /// `drop_unknown` leaves out ids the directory does not know, which in a 1:1 is a bot.
     fn named(&self, members: Vec<NativeMember>, drop_unknown: bool) -> Vec<Value> {
+        let scope = self.session.directory_scope();
         let known = PROFILES.lock().unwrap();
+        let looked_up = LOOKED_UP.lock().unwrap();
+        let unknown_to_directory = |user_id: &String| {
+            !known.contains_key(user_id) && looked_up.contains(&(scope.clone(), user_id.clone()))
+        };
         members
             .into_iter()
-            .filter(|member| !drop_unknown || !matches!(known.get(&member.user_id), Some(None)))
+            .filter(|member| !drop_unknown || !unknown_to_directory(&member.user_id))
             .map(|mut member| {
-                let profile = known.get(&member.user_id).cloned().flatten();
+                let profile = known.get(&member.user_id).cloned();
                 if member.name.is_none() {
                     member.name = profile
                         .as_ref()
@@ -296,14 +312,18 @@ impl<'a> NativeChats<'a> {
     }
 }
 
-/// Directory people for profiles found outside the own organization, remembered as external.
-pub fn remember_external(profiles: Vec<UserProfile>) -> Vec<graph::User> {
+/// Directory people for profiles found outside the own organization, remembered as external
+/// for the account and tenant of `scope` (see `Session::directory_scope`).
+pub fn remember_external(scope: &str, profiles: Vec<UserProfile>) -> Vec<graph::User> {
     let mut external = EXTERNAL.lock().unwrap();
     let mut known = PROFILES.lock().unwrap();
     profiles
         .into_iter()
         .map(|profile| {
-            external.insert(profile.user_id.clone(), profile.tenant_name.clone());
+            external.insert(
+                (scope.to_owned(), profile.user_id.clone()),
+                profile.tenant_name.clone(),
+            );
             let user = graph::User {
                 id: profile.user_id.clone(),
                 display_name: profile.display_name.clone(),
@@ -312,7 +332,7 @@ pub fn remember_external(profiles: Vec<UserProfile>) -> Vec<graph::User> {
                 job_title: profile.job_title.clone(),
                 department: profile.department.clone(),
             };
-            known.insert(profile.user_id.clone(), Some(profile));
+            known.insert(profile.user_id.clone(), profile);
             user
         })
         .collect()
@@ -353,10 +373,16 @@ fn remember_tenants(thread: &Value) {
     }
 }
 
-/// People of other organizations the lookups met, with their organization's name when known.
-/// A chat member whose tenant is not `home_tenant` counts too.
-pub fn external_people(home_tenant: Option<&str>) -> Vec<(String, Option<String>)> {
-    let mut people: HashMap<String, Option<String>> = EXTERNAL.lock().unwrap().clone();
+/// People of other organizations the lookups of `scope` met, with their organization's name when
+/// known. A chat member whose tenant is not `home_tenant` counts too.
+pub fn external_people(scope: &str, home_tenant: Option<&str>) -> Vec<(String, Option<String>)> {
+    let mut people: HashMap<String, Option<String>> = EXTERNAL
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|((asked_by, _), _)| asked_by == scope)
+        .map(|((_, user_id), tenant_name)| (user_id.clone(), tenant_name.clone()))
+        .collect();
     if let Some(home_tenant) = home_tenant {
         for (user_id, tenant) in TENANTS.lock().unwrap().iter() {
             if tenant != home_tenant {
@@ -369,7 +395,7 @@ pub fn external_people(home_tenant: Option<&str>) -> Vec<(String, Option<String>
 
 /// What the directory lookups learned about a user, for callers outside the chat path.
 pub fn known_profile(user_id: &str) -> Option<UserProfile> {
-    PROFILES.lock().unwrap().get(user_id).cloned().flatten()
+    PROFILES.lock().unwrap().get(user_id).cloned()
 }
 
 fn profile_name(user_id: &str) -> Option<String> {
@@ -388,7 +414,7 @@ mod tests {
             {"id": "8:orgid:tenant-test-home", "tenantId": "home"},
             {"id": "8:orgid:tenant-test-guest", "tenantId": "other"},
         ]}));
-        let people = super::external_people(Some("home"));
+        let people = super::external_people("", Some("home"));
         assert!(
             people
                 .iter()
@@ -399,6 +425,28 @@ mod tests {
                 .iter()
                 .any(|(user_id, _)| user_id == "tenant-test-home")
         );
+    }
+
+    #[test]
+    fn someone_external_to_one_account_is_not_external_to_another() {
+        let profile = chatsvc::UserProfile {
+            user_id: "scope-test-person".into(),
+            display_name: None,
+            email: None,
+            user_principal_name: None,
+            job_title: None,
+            department: None,
+            tenant_name: Some("Other Org".into()),
+        };
+        super::remember_external("account-a|", vec![profile]);
+        let external_to = |scope: &str| {
+            super::external_people(scope, None)
+                .iter()
+                .any(|(user_id, _)| user_id == "scope-test-person")
+        };
+        assert!(external_to("account-a|"));
+        assert!(!external_to("account-b|"));
+        assert!(super::known_profile("scope-test-person").is_some());
     }
 
     #[test]

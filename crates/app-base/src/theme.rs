@@ -11,6 +11,7 @@ pub use schemes::{
     active_scheme as scheme, active_shade as shade, default_scheme, palettes, scheme_by_id,
     set_active_scheme, set_active_shade, set_thread_scheme, set_thread_shade,
 };
+pub use schemes::{active_accent, scheme_accent, set_active_accent, with_accent};
 
 const FONT_FAMILY: &str = "Google Sans Flex";
 const MONO_FAMILIES: [&str; 2] = ["Cascadia Code", "Consolas"];

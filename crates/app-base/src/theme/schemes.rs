@@ -1,5 +1,7 @@
 use std::cell::Cell;
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Shade {
@@ -33,7 +35,7 @@ impl Shade {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Palette {
     pub shade: Shade,
     pub background: u32,
@@ -453,15 +455,132 @@ pub fn active_shade() -> Shade {
 }
 
 pub fn active_palette() -> &'static Palette {
+    let overridden =
+        THREAD_SCHEME.with(Cell::get).is_some() || THREAD_SHADE.with(Cell::get).is_some();
+    if !overridden {
+        let accented = ACCENTED_PALETTE.load(Ordering::Acquire);
+        if !accented.is_null() {
+            // SAFETY: only ever set to a leaked `&'static Palette` from `accented_palette`.
+            return unsafe { &*accented };
+        }
+    }
     active_scheme().palette(active_shade())
 }
 
 pub fn set_active_scheme(id: &str) {
     ACTIVE_SCHEME.store(position(id), Ordering::Relaxed);
+    refresh_accented();
 }
 
 pub fn set_active_shade(shade: Shade) {
     ACTIVE_SHADE.store(shade.index(), Ordering::Relaxed);
+    refresh_accented();
+}
+
+/// An accent colour (0xRRGGBB) laid over the active scheme, e.g. the colour of the account whose
+/// conversation is open. `None` keeps the scheme's own accent. High contrast keeps its own.
+pub fn set_active_accent(rgb: Option<u32>) {
+    ACTIVE_ACCENT.store(
+        rgb.map_or(NO_ACCENT, |rgb| rgb & 0xffffff),
+        Ordering::Relaxed,
+    );
+    refresh_accented();
+}
+
+/// The active scheme's own accent, without an account colour laid over: what "Theme colour"
+/// means for an account, whichever account the window shows.
+pub fn scheme_accent() -> u32 {
+    active_scheme().palette(active_shade()).accent
+}
+
+pub fn active_accent() -> Option<u32> {
+    let accent = ACTIVE_ACCENT.load(Ordering::Relaxed);
+    (accent != NO_ACCENT).then_some(accent)
+}
+
+const NO_ACCENT: u32 = u32::MAX;
+static ACTIVE_ACCENT: AtomicU32 = AtomicU32::new(NO_ACCENT);
+static ACCENTED_PALETTE: AtomicPtr<Palette> = AtomicPtr::new(std::ptr::null_mut());
+/// Palettes with an accent laid over, built once per scheme, shade and colour (a handful at most).
+static ACCENTED: Mutex<Option<HashMap<(usize, u8, u32), &'static Palette>>> = Mutex::new(None);
+
+fn refresh_accented() {
+    let shade = Shade::from_index(ACTIVE_SHADE.load(Ordering::Relaxed));
+    let scheme_index = ACTIVE_SCHEME.load(Ordering::Relaxed).min(SCHEMES.len() - 1);
+    let pointer = match active_accent() {
+        Some(rgb) if shade != Shade::HighContrast => {
+            let palette = accented_palette(scheme_index, shade, rgb);
+            palette as *const Palette as *mut Palette
+        }
+        _ => std::ptr::null_mut(),
+    };
+    ACCENTED_PALETTE.store(pointer, Ordering::Release);
+}
+
+fn accented_palette(scheme_index: usize, shade: Shade, rgb: u32) -> &'static Palette {
+    let mut cache = ACCENTED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let cache = cache.get_or_insert_with(HashMap::new);
+    *cache
+        .entry((scheme_index, shade.index(), rgb))
+        .or_insert_with(|| {
+            Box::leak(Box::new(with_accent(
+                SCHEMES[scheme_index].palette(shade),
+                rgb,
+            )))
+        })
+}
+
+/// The palette with its accent family taken from `rgb`; surfaces and text stay.
+pub fn with_accent(base: &Palette, rgb: u32) -> Palette {
+    const WHITE: u32 = 0xffffff;
+    const BLACK: u32 = 0x000000;
+    let mut palette = base.clone();
+    palette.accent = rgb;
+    if base.shade.is_dark() {
+        palette.accent_text = mix(rgb, WHITE, 0.3);
+        palette.accent_soft = mix(rgb, WHITE, 0.6);
+        palette.accent_strong = mix(rgb, BLACK, 0.25);
+        palette.on_accent = if luminance(rgb) > 0.55 {
+            base.background
+        } else {
+            WHITE
+        };
+        palette.bubble_own = mix(base.background, rgb, 0.22);
+        palette.mention_background_own = mix(base.background, rgb, 0.32);
+        palette.own_read = palette.accent_soft;
+        palette.selection = (rgb << 8) | 0x66;
+        palette.rule_own = mix(base.background, rgb, 0.45);
+    } else {
+        palette.accent_text = mix(rgb, BLACK, 0.12);
+        palette.accent_soft = mix(rgb, BLACK, 0.22);
+        palette.accent_strong = mix(rgb, BLACK, 0.3);
+        palette.on_accent = WHITE;
+        palette.bubble_own = mix(WHITE, rgb, 0.12);
+        palette.mention_background_own = mix(WHITE, rgb, 0.28);
+        palette.own_read = palette.accent_text;
+        palette.selection = (rgb << 8) | 0x40;
+        palette.rule_own = mix(WHITE, rgb, 0.3);
+    }
+    palette
+}
+
+fn channels(rgb: u32) -> [f32; 3] {
+    [(rgb >> 16) & 0xff, (rgb >> 8) & 0xff, rgb & 0xff].map(|channel| channel as f32)
+}
+
+fn mix(from: u32, to: u32, amount: f32) -> u32 {
+    let (from, to) = (channels(from), channels(to));
+    (0..3).fold(0, |rgb, index| {
+        let value = from[index] + (to[index] - from[index]) * amount;
+        (rgb << 8) | value.round().clamp(0., 255.) as u32
+    })
+}
+
+fn luminance(rgb: u32) -> f32 {
+    let [red, green, blue] = channels(rgb);
+    (0.2126 * red + 0.7152 * green + 0.0722 * blue) / 255.
 }
 
 pub fn set_thread_scheme(id: Option<&str>) {
@@ -627,6 +746,38 @@ mod tests {
                 palette.shade
             );
         }
+    }
+
+    #[test]
+    fn every_account_colour_keeps_readable_text_on_its_accent() {
+        for scheme in SCHEMES {
+            for shade in [Shade::Dark, Shade::Light] {
+                for color in crate::accounts::COLORS {
+                    let palette = with_accent(scheme.palette(shade), color.rgb);
+                    assert_eq!(palette.accent, color.rgb);
+                    assert!(
+                        contrast(palette.on_accent, palette.accent) >= 4.5,
+                        "{} {shade:?} {}: on_accent",
+                        scheme.id,
+                        color.id
+                    );
+                    assert_eq!(palette.background, scheme.palette(shade).background);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_account_accent_replaces_the_scheme_accent_until_cleared() {
+        set_active_shade(Shade::Dark);
+        set_active_accent(Some(0x1f7a45));
+        assert_eq!(active_palette().accent, 0x1f7a45);
+        assert_eq!(scheme_accent(), active_scheme().palette(Shade::Dark).accent);
+        set_thread_shade(Some(Shade::Light));
+        assert_eq!(active_palette(), active_scheme().palette(Shade::Light));
+        set_thread_shade(None);
+        set_active_accent(None);
+        assert_eq!(active_palette(), active_scheme().palette(Shade::Dark));
     }
 
     #[test]

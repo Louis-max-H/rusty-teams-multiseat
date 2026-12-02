@@ -78,6 +78,7 @@ pub struct Session {
     force_refresh: Arc<AtomicBool>,
     native: Option<Arc<NativeHttp>>,
     tenant: Option<Arc<str>>,
+    account: Option<Arc<str>>,
 }
 
 impl Session {
@@ -97,6 +98,7 @@ impl Session {
         Ok(Session {
             native: native_http(&config),
             tenant: None,
+            account: None,
             transport,
             config,
             tabs: Arc::new(
@@ -123,6 +125,22 @@ impl Session {
     /// The tenant set with [`Session::in_tenant`]; `None` is the account's home tenant.
     pub fn tenant(&self) -> Option<&str> {
         self.tenant.as_deref()
+    }
+
+    /// The same session labelled with the app's account id, when several accounts run in one process.
+    /// Caches that hold what one account's directory said are kept apart by it.
+    pub fn for_account(mut self, account: &str) -> Session {
+        self.account = Some(account.into());
+        self
+    }
+
+    /// Key for caches of directory answers: what the directory knows depends on the account and tenant asking.
+    pub fn directory_scope(&self) -> String {
+        format!(
+            "{}|{}",
+            self.account.as_deref().unwrap_or_default(),
+            self.tenant.as_deref().unwrap_or_default()
+        )
     }
 
     pub async fn request(

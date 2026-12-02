@@ -2,6 +2,7 @@
 //! keeps the other flags of the process but must not repeat these.
 use std::ffi::OsString;
 
+use crate::accounts::DUPLICATE_ACCOUNT_FLAG;
 use crate::orgs::{OPEN_CONVERSATION_FLAG, REFUSED_ORG_FLAG};
 
 pub const JOIN_FLAG: &str = "--join";
@@ -10,13 +11,14 @@ pub const ADMIT_ALL_FLAG: &str = "--admit-all";
 pub const UNMUTE_FLAG: &str = "--unmute";
 pub const CALL_FLAG: &str = "--call";
 
-const ONE_SHOT_WITH_VALUE: [&str; 8] = [
+const ONE_SHOT_WITH_VALUE: [&str; 9] = [
     "--query",
     "--type",
     "--open",
     "--open-channel",
     OPEN_CONVERSATION_FLAG,
     REFUSED_ORG_FLAG,
+    DUPLICATE_ACCOUNT_FLAG,
     JOIN_FLAG,
     CALL_FLAG,
 ];

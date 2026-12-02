@@ -57,6 +57,10 @@ pub struct ChatsPage {
 
 #[allow(async_fn_in_trait)]
 pub trait Remote {
+    /// Key that keeps what this remote's directory said apart from other accounts in the process.
+    fn directory_scope(&self) -> String {
+        String::new()
+    }
     async fn me(&self) -> Result<User>;
     async fn chats_page(&self, top: usize) -> Result<ChatsPage>;
     async fn chats_at(&self, next_link: &str) -> Result<ChatsPage>;
@@ -670,6 +674,10 @@ pub trait Remote {
 }
 
 impl Remote for Graph {
+    fn directory_scope(&self) -> String {
+        self.session().directory_scope()
+    }
+
     async fn me(&self) -> Result<User> {
         Ok(Graph::me(self).await?)
     }
@@ -1082,7 +1090,10 @@ impl Remote for Graph {
                 .await
             {
                 Ok(external) => {
-                    let found = crate::native::remember_external(external);
+                    let found = crate::native::remember_external(
+                        &self.session().directory_scope(),
+                        external,
+                    );
                     if let Some(error) = directory_error {
                         let matched: Vec<User> = found
                             .into_iter()
